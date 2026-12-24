@@ -61,6 +61,7 @@ kick_host = (
 
 harness = r'''
 #include "NativeLegacyRequest.h"
+#include "NativeDpuBackend.h"
 #include "NativeGOPWire.h"
 #include "NativeSnapshotPin.h"
 #include <cassert>
@@ -258,9 +259,9 @@ struct Display {
     bool stagedReady = false;
     int fakeFenceTimer = 1;
     int *fenceTimer = &fakeFenceTimer;
-    struct UbwcInfo { bool active = false; };
-    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; UbwcInfo ubwc; };
+    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; native_dpu::UbwcInfo ubwc; };
     DirectSlot directSlots[4] = {};
+    void *ml = nullptr;
     struct E1Snapshot {} pendingE1, stagedE1;
     native_display::SnapshotPin snapshotPin;
     static inline const char scanBlank = 0;
@@ -296,6 +297,8 @@ struct Display {
         return gC.gpuReady;
     }
     void flip(uint32_t, uint32_t, const DirectSlot * = nullptr) { ++flipCalls; }
+    bool validateSwapMultiLayer(const OriginalLegacySwapRequest *) { return false; }
+    bool kickOnceMultiLayer(const OriginalLegacySwapRequest *) { return false; }
     void armLatchTimer(bool) {}
     void advanceStagedFence() {}
     void directToBoot() { ++gC.directToBootCalls; directBoot = true; shownSlot = -1; }
