@@ -90,7 +90,7 @@ struct Timer {
 };
 
 struct Display {
-    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; uint64_t used, physical, midPhysical, lastPhysical; };
+    struct DirectSlot { OSObject *surface; IOMemoryDescriptor *memory; uint32_t iova; uint32_t pages; uint64_t used, physical, midPhysical, lastPhysical, anchorPhysical; };
     struct E1Snapshot { bool valid; uint32_t globalTarget, surfTarget[2]; uint64_t startUs, surfReadyUs, globalReadyUs; uint16_t flags; uint32_t fenceWaitUs; };
     struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
     const OriginalLegacySwapRequest *fenceFor = nullptr, *gpuRequest = nullptr, *latchRequest = nullptr, *validated[8] = {};
@@ -101,6 +101,11 @@ struct Display {
     bool fenceCaptured = false, fenceSlow = false, traceGpuComplete = false, gpuRetired = false, transferred = false;
     bool gopSurfaceFence = false, gopFenceIrq = false, e1HaveSurf = false, fenceWatchArmed = false;
     bool phase1 = false, latchCoarseWake = false, timedKickDeferred = false, hasBackendLayout = false;
+    bool wakePollArmed = false, latchSuspended = false, latchLateLogged = false, gpuBypass = false, gpuBypassNext = false;
+    unsigned wakePollAttempts = 0;
+    uint32_t unconfirmedSlotMask = 0;
+    struct ConfirmedDeferred { const OriginalLegacySwapRequest *request; uint64_t confirmedTime; } confirmedDeferred[4] = {};
+    struct MultiLayerState { int pendingSlots[native_dpu::kMaxLayers]; } *ml = nullptr;
     uint32_t e1SurfTarget[2] = {0, 0}, e1SurfEpoch = 0;
     uint64_t e1StartUs = 0, e1SurfReadyUs = 0, e1GlobalReadyUs = 0;
     uint16_t e1Flags = 0;
@@ -109,13 +114,15 @@ struct Display {
     native_timed_present::PeriodEstimator periodEst = {};
     native_display::ScanReturn scanReturn;
     native_display::SnapshotPin snapshotPin;
-    Timer timer;
-    Timer *fenceTimer = &timer, *latchTimer = &timer;
+    Timer fenceTimerObj, latchTimerObj, wakeTimerObj;
+    Timer *fenceTimer = &fenceTimerObj, *latchTimer = &latchTimerObj, *wakeTimer = &wakeTimerObj;
+    Timer &timer = fenceTimerObj;
     void *fenceWakeSource = nullptr;
-    unsigned waits = 0, passed = 0;
+    unsigned waits = 0, passed = 0, cancelGpuCalls = 0;
     void disarmFenceWatch() { fenceWatchArmed = false; }
     void clearStaged() {}
     void resetMultiLayerOnCancel() {}
+    void cancelGpuSwap() { ++cancelGpuCalls; gpuRequest = nullptr; gpuRetired = false; }
     uint64_t traceId(const OriginalLegacySwapRequest *) { return 1; }
     void stat(unsigned) {}
     void note(unsigned event, int, const OriginalLegacySwapRequest *) { if (event == 2) ++waits; if (event == 3) ++passed; }
@@ -148,11 +155,28 @@ int main() {
     assert(d.gpuWrote(&b) && d.traceGpuComplete);
     queryBoth = nullptr;
 
-    // Cancellation clears both fence targets and resets pending state.
+    // Cancellation uses 3 distinct armed timers and non-zero/opposite seeded fields (m6).
     query(true, 150, 149); assert(!d.gpuWrote(&b) && d.fenceTarget == 150);
+    d.fenceTarget1 = 77;
+    d.traceGpuComplete = true;
+    d.fenceTimerObj.delay = 200;
+    d.latchTimerObj.delay = 500;
+    d.wakeTimerObj.delay = 10000;
+    d.pendingSlot = 2;
+    d.latchRequest = &b;
+    d.confirmedDeferred[0] = {&a, 999};
+    d.unconfirmedSlotMask = 0;
     d.validated[0] = &b; d.gpuRequest = &b; d.transferred = true; d.gpuRetired = true;
-    assert(d.cancelSwapsAfterTimeout() && !d.timer.delay && !d.fenceFor && !d.fenceCaptured && !d.fenceTarget1);
-    assert(!d.validated[0] && !d.gpuRequest && !d.transferred && !d.gpuRetired && !d.traceGpuComplete);
+    d.wakePollArmed = true; d.wakePollAttempts = 9; d.latchSuspended = true; d.latchLateLogged = true;
+    d.gpuBypass = true; d.gpuBypassNext = true;
+    assert(d.cancelSwapsAfterTimeout());
+    assert(!d.fenceTimerObj.delay && !d.latchTimerObj.delay && !d.wakeTimerObj.delay);
+    assert(!d.fenceFor && !d.fenceCaptured && !d.fenceTarget1 && !d.traceGpuComplete);
+    assert(!d.validated[0] && !d.gpuRequest && !d.transferred && !d.gpuRetired);
+    assert(!d.wakePollArmed && d.wakePollAttempts == 0 && !d.latchSuspended && !d.latchLateLogged);
+    assert(!d.gpuBypass && !d.gpuBypassNext && !d.confirmedDeferred[0].request && d.cancelGpuCalls == 1);
+    assert((d.unconfirmedSlotMask & (1u << 2)) != 0u);
+    d.unconfirmedSlotMask = 0u;
 
     // Legacy & CPU-only fallback.
     queryDetail = nullptr;
